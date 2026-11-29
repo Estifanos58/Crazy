@@ -4,6 +4,7 @@ import { useEffect, useRef } from 'react';
 import { WifiOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { useGameStore } from '@/lib/store';
+import { attemptChunkReload, isChunkLoadError } from '@/lib/chunk-error';
 
 export function ConnectionManager() {
   const { connect, isConnected, isRestoringSession } = useGameStore();
@@ -43,13 +44,30 @@ export function ConnectionManager() {
       }
     };
 
+    const handleWindowError = (event: ErrorEvent) => {
+      if (isChunkLoadError(event.error ?? event.message)) {
+        attemptChunkReload();
+      }
+    };
+
+    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+      if (isChunkLoadError(event.reason)) {
+        event.preventDefault();
+        attemptChunkReload();
+      }
+    };
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('error', handleWindowError);
+    window.addEventListener('unhandledrejection', handleUnhandledRejection);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('error', handleWindowError);
+      window.removeEventListener('unhandledrejection', handleUnhandledRejection);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [connect]);
