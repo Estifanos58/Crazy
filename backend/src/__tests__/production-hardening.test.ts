@@ -380,7 +380,6 @@ describe('5. Rate Limiting, Enumeration Protection & Metrics Endpoint', () => {
     baseUrl = `http://127.0.0.1:${addr.port}`;
 
     closeServer = async () => {
-      BlunderService.stopRecoverySweeper();
       TimerService.clearAllTimers();
       io.close();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));

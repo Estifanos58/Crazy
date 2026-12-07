@@ -4,6 +4,7 @@ import { RuleService } from './rule.service';
 import { RoomLockService } from './lock.service';
 import { SessionAuthService } from './session-auth.service';
 import { BlunderService } from './blunder.service';
+import { TimerService } from './timer.service';
 import { GameBroadcaster } from './game-broadcaster.service';
 import { metrics } from '../utils/metrics';
 import type {
@@ -17,6 +18,15 @@ import type {
 } from '../types/game.types';
 
 export class GameOrchestrator {
+  private static async clearBlunderIfPresent(room: GameRoom): Promise<void> {
+    if (room.blunderState) {
+      await BlunderService.clearDeadline(room.roomId);
+      room.blunderState = undefined;
+    } else {
+      TimerService.clearRoomTimers(room.roomId);
+    }
+  }
+
   /**
    * Delegate authentication to SessionAuthService
    */
@@ -122,8 +132,7 @@ export class GameOrchestrator {
       }
 
       // Valid Move: Apply card effects
-      await BlunderService.clearDeadline(roomId);
-      room.blunderState = undefined;
+      await this.clearBlunderIfPresent(room);
 
       const effectiveConfig = RuleService.mergeConfig(room.ruleConfig);
       const { updatedState, events } = RuleService.applyCardEffects(
@@ -322,7 +331,7 @@ export class GameOrchestrator {
 
       const isActualCreator = room.creatorId === player.id;
       if (isCreatorRequested && isActualCreator) {
-        await BlunderService.clearDeadline(roomId);
+        await this.clearBlunderIfPresent(room);
         await RoomService.deleteRoom(roomId);
         metrics.inc('rooms_terminated_total');
         return { terminated: true, leavingPlayer: player, events: [] };
@@ -354,7 +363,7 @@ export class GameOrchestrator {
       // If room is now completely empty, clean up Redis + timers
       const totalRemaining = room.players.length + (room.finishedPlayers?.length || 0);
       if (totalRemaining === 0) {
-        await BlunderService.clearDeadline(roomId);
+        await this.clearBlunderIfPresent(room);
         await RoomService.deleteRoom(roomId);
         metrics.inc('rooms_terminated_total');
         return { terminated: true, leavingPlayer: player, events: [] };
@@ -376,7 +385,7 @@ export class GameOrchestrator {
 
       // If <= 1 active players remain during an active game, conclude the match properly
       if (room.gameStarted && room.players.length <= 1) {
-        await BlunderService.clearDeadline(roomId);
+        await this.clearBlunderIfPresent(room);
         room.gameOver = true;
         room.gameStarted = false;
         room.currentTurn = undefined;
@@ -432,7 +441,7 @@ export class GameOrchestrator {
         return { success: false, error: 'At least 2 players are required to play again' };
       }
 
-      await BlunderService.clearDeadline(roomId);
+      await this.clearBlunderIfPresent(room);
 
       const resetRoom = await RoomService.resetGameUnlocked(room);
 

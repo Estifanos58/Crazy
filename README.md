@@ -136,7 +136,7 @@ Crazy/
 ```mermaid
 flowchart LR
     User["Client Browser"] -->|":3000 HTTP"| FE["frontend\n(Next.js standalone, :3000)\nhealthcheck: wget /"]
-    User -->|":3001 WebSocket / HTTP"| BE["backend\n(Node 22 Express + Socket.IO, :3001)\nhealthcheck: /health/ready"]
+    User -->|":3001 WebSocket / HTTP"| BE["backend\n(Node 22 Express + Socket.IO, :3001)\nhealthcheck: /health/live"]
 
     subgraph Network["crazy-network (Docker bridge)"]
         FE
@@ -210,8 +210,8 @@ flowchart LR
 - **Redis Data & Persistence**:
   - Room state (`room:<roomId>`) is stored as JSON with a 4-hour TTL (`14400s`).
   - Mutations run under per-room Promise queues + Redis `SET NX PX` locks (`lock:room:<roomId>`) + monotonic fencing tokens (`lock:fence:<roomId>`, `room:fence:<roomId>`) + fenced Lua writes.
-  - Blunder deadlines persist in Sorted Set `blunder:deadlines` and are recovered on backend startup and via a `1000ms` sweeper.
-  - **Production Policy**: Redis is strictly mandatory when `NODE_ENV=production`.
+  - Blunder deadlines persist in Sorted Set `blunder:deadlines`, are recovered once on backend startup, and resolve via local `TimerService` timers without background Redis polling.
+  - **Lazy Redis Connection & Production Policy**: Redis connections are initialized lazily on the first Redis-dependent operation (coalescing concurrent connection attempts) and reused during activity; Redis is strictly mandatory when `NODE_ENV=production` (never falls back to memory).
 
 ---
 

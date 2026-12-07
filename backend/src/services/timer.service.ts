@@ -61,4 +61,20 @@ export class TimerService {
     }
     this.activeTimers.clear();
   }
+
+  /**
+   * Return the number of active in-memory timers, optionally filtered by key prefix.
+   */
+  static getActiveTimerCount(prefix?: string): number {
+    if (!prefix) {
+      return this.activeTimers.size;
+    }
+    let count = 0;
+    for (const key of this.activeTimers.keys()) {
+      if (key.startsWith(prefix)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
 }

@@ -19,8 +19,8 @@ The backend is **strictly server-authoritative**: clients never mutate decks, pl
 2. Creates an Express app with `cors` (configured via `parseCorsOrigins()`), optional `trust proxy` (`TRUST_PROXY=true`), and an HTTP server.
 3. Initializes `Socket.IO` Server (`pingTimeout: 60000`, `pingInterval: 25000`, `upgradeTimeout: 30000`, `maxHttpBufferSize: 100000`, transports `['websocket', 'polling']`).
 4. Registers HTTP routes: `GET /`, `GET /health`, `GET /health/live`, `GET /health/ready`, and `GET /metrics`.
-5. Connects to Redis via `redisService.connect()`, registers Socket.IO handlers via `SocketController`, recovers any pending blunder deadlines from Redis (`BlunderService.recoverDeadlines(io)`), and starts the 1000ms recovery sweeper (`BlunderService.startRecoverySweeper(io, 1000)`).
-6. Handles `SIGTERM` and `SIGINT` gracefully by stopping the blunder sweeper, clearing in-memory timers, closing Socket.IO, disconnecting Redis, and closing the HTTP server.
+5. Registers Socket.IO handlers via `SocketController`, runs one-time startup recovery of any pending blunder deadlines from Redis (`await BlunderService.recoverDeadlines(io)` — which lazily initializes the Redis connection when configured), and starts listening without any background Redis polling.
+6. Handles `SIGTERM` and `SIGINT` gracefully by clearing in-memory timers, closing Socket.IO, disconnecting Redis, and closing the HTTP server.
 
 ### Shared Contracts & Runtime Validation
 - TypeScript types in [`shared/types/game.types.ts`](../shared/types/game.types.ts) and [`shared/types/socket.types.ts`](../shared/types/socket.types.ts) are compiled alongside `backend/src/` (`rootDir: ".."` in `backend/tsconfig.json`).
@@ -157,7 +157,7 @@ flowchart TB
 | `CardService` | [`card.service.ts`](src/services/card.service.ts) | Creates standard 52-card decks (`${rank}-${suit}`), shuffles using Fisher-Yates with `crypto.randomInt`, deals starting hands (+1 extra card to first player), and auto-reshuffles the discard pile (preserving `topCard`) when the deck empties. |
 | `RoomLockService` | [`lock.service.ts`](src/services/lock.service.ts) | Serializes per-room async operations via an in-process Promise queue (`localQueues`), acquires Redis distributed locks (`SET NX PX`), mints monotonic fencing tokens, renews TTLs in the background, and executes fenced Lua saves/deletes. |
 | `SessionAuthService` | [`session-auth.service.ts`](src/services/session-auth.service.ts) | Verifies `playerToken` using `crypto.timingSafeEqual`. Rejects invalid explicit credentials without falling back to `socket.id`; falls back to `socket.id` only when neither `playerId` nor `playerToken` is provided. |
-| `BlunderService` | [`blunder.service.ts`](src/services/blunder.service.ts) | Places illegal plays in server escrow (`room.blunderState`), schedules local `TimerService` fast-path timers, persists deadlines in Redis Sorted Set `blunder:deadlines`, runs a 1000ms recovery sweeper, and resolves `revertBlunder`, `callCrazy`, and `handleBlunderTimeout`. |
+| `BlunderService` | [`blunder.service.ts`](src/services/blunder.service.ts) | Places illegal plays in server escrow (`room.blunderState`), schedules local `TimerService` timers, persists deadlines in Redis Sorted Set `blunder:deadlines` for one-time startup recovery, and resolves `revertBlunder`, `callCrazy`, and `handleBlunderTimeout` under room lock. |
 | `GameBroadcaster` | [`game-broadcaster.service.ts`](src/services/game-broadcaster.service.ts) | Single sanitizer producing `PublicRoom` and `GameStateResponse`. Dispatches private `game-started` and `game-update` payloads per socket/player room (`player:${playerId}`), ensuring opponent hands and `token` values are never leaked. |
 | `RateLimitService` | [`rate-limit.service.ts`](src/services/rate-limit.service.ts) | Enforces per-IP concurrent connection caps (`MAX_CONNECTIONS_PER_IP`, default `25`) and atomic Lua fixed-window rate limits (`rl:<action>:<identifier>`) across handshake, discovery, auth failures, and gameplay events. Fails closed on Redis errors. |
 | `TimerService` | [`timer.service.ts`](src/services/timer.service.ts) | Tracks in-process `NodeJS.Timeout` handles (`.unref()`ed) keyed by room and timer ID, supporting targeted cancellation and shutdown cleanup. |
@@ -340,7 +340,7 @@ classDiagram
    - When an active-turn player plays an illegal card combination (`canChallengeCrazy: true`) and `crazyChallenge.enabled` is true, the cards are **removed from `player.cards` and placed into `room.blunderState.cards`** (escrow) to prevent card duplication.
    - **Revert Window (`DEFAULT_REVERT_TIMEOUT_MS = 5000` ms)**: Blunderer may emit `revert-blunder` to reclaim escrowed cards without penalty.
    - **Challenge Window (`DEFAULT_CHALLENGE_TIMEOUT_MS = 8000` ms)**: Any active opponent may emit `call-crazy` to return the escrowed cards to the blunderer and force them to draw `crazyChallenge.penalty` cards (turn remains with the blunderer).
-   - **Server Timeout (`8025` ms local timer + `1000` ms Redis ZSET sweeper)**: Automatically returns escrowed cards, draws `crazyChallenge.penalty` cards, and advances the turn.
+   - **Server Timeout (`8025` ms local timer + durable Redis ZSET `blunder:deadlines`)**: Automatically returns escrowed cards, draws `crazyChallenge.penalty` cards, and advances the turn under distributed room lock.
 5. **Rule Presets (`RulePresets` in `rule-builder.ts`)**:
    - `standard`: `A♠` +5, `2` +2, `5` Reverse, `7` Skip/Multi-drop, `J`/`8` Wild, Crazy penalty +2.
    - `beginner`: `A♠` +3, `2` +1, Crazy penalty +1.
@@ -377,7 +377,7 @@ flowchart LR
     LOCK -->|mints monotonic token| LFENCE
     LOCK -->|verified by Lua| ROOM
     LFENCE -->|compared against| RFENCE
-    BLUNDER -->|swept every 1000ms under| LOCK
+    BLUNDER -->|recovered on startup & resolved under| LOCK
 ```
 
 ### Locking, Fencing & Atomic Lua Scripts (`lock.service.ts`, `rate-limit.service.ts`)
@@ -392,10 +392,11 @@ Every room mutation executes inside `RoomLockService.runWithLock(roomId, fn)`:
    - `RELEASE_LOCK_LUA`: Compare-and-delete on `lock:room:<roomId>`.
    - `RATE_LIMIT_INCR_LUA`: Atomically increments `rl:<action>:<identifier>`, sets `PEXPIRE` on first hit, and repairs missing TTLs (`pttl < 0`).
 
-### Durable Blunder Recovery & Fallback Policy
-- **Restart Recovery**: On startup (`server.ts`), `BlunderService.recoverDeadlines(io)` scans `blunder:deadlines` and schedules/resolves pending blunders. The `1000ms` recovery sweeper (`sweepDueDeadlines`) ensures blunders resolve even if a previous backend instance crashed mid-window.
+### Durable Blunder Recovery, Lazy Connection & Fallback Policy
+- **Restart Recovery & Local Timers**: Newly registered blunder deadlines persist in `blunder:deadlines` for crash/restart durability and resolve via local `TimerService` timers (`handleBlunderTimeout` under `RoomLockService` + fencing). On startup (`server.ts`), `BlunderService.recoverDeadlines(io)` performs a one-time scan of `blunder:deadlines` to resolve expired blunders and reschedule future timers—eliminating continuous 1-second Redis polling.
+- **Lazy Redis Connection & Concurrency**: `RedisService` (`config/redis.ts`) validates environment policy on startup without opening a socket until a Redis-dependent operation runs (`ensureConnected()`), coalesces concurrent connection attempts into a single shared in-flight promise, reuses the open connection during activity, and reconnects lazily if the connection drops.
 - **In-Memory Fallback Policy (`config/redis.ts`)**:
-  - In `NODE_ENV=production`: Redis is **strictly mandatory**. Setting `ALLOW_MEMORY_STORE=true`, `REDIS_USE_MEMORY=true`, or `REDIS_REQUIRED=false` throws a fatal startup error.
+  - In `NODE_ENV=production`: Redis is **strictly mandatory**. Setting `ALLOW_MEMORY_STORE=true`, `REDIS_USE_MEMORY=true`, or `REDIS_REQUIRED=false` throws a fatal startup error, and connection failures never silently fall back to memory.
   - In `development`/`test`: In-memory store (which mirrors the Lua scripts and ZSET operations in-process) is used **only** when explicitly opted in (`ALLOW_MEMORY_STORE=true` or `REDIS_USE_MEMORY=true`), or in `test` when `REDIS_URL` is unset.
 
 ---
@@ -459,8 +460,8 @@ All events are validated with Zod (`backend/src/validation/socket.schemas.ts`) a
 ## 9. Operations, Testing & Development
 
 ### HTTP Health & Metrics Endpoints
-- `GET /health` and `GET /health/live`: Liveness probe (`200 OK`, `{ status: 'ok', uptimeSeconds, timestamp }`).
-- `GET /health/ready`: Readiness probe running `redisService.ping()`. Returns `200 OK` with `store`, `activeConnections`, and `pendingBlunderTimers`, or `503 Service Unavailable` when required Redis is unreachable.
+- `GET /health` and `GET /health/live`: Zero-Redis liveness probe (`200 OK`, `{ status: 'ok', uptimeSeconds, timestamp }`). Used by Docker/Compose `HEALTHCHECK`s so frequent probes never generate Redis traffic.
+- `GET /health/ready`: Redis-dependent readiness probe running `redisService.ping()`. Returns `200 OK` with `store`, `activeConnections`, and in-process `pendingBlunderTimers`, or `503 Service Unavailable` when required Redis is unreachable.
 - `GET /metrics`: Operational metrics (`crazy_uptime_seconds`, `crazy_active_socket_connections`, and 16 counters). Returns Prometheus `text/plain` by default or JSON when `Accept: application/json` is sent. Protected by `Authorization: Bearer <METRICS_TOKEN>` (`crypto.timingSafeEqual`) when `METRICS_TOKEN` is set.
 
 ### Environment Variables

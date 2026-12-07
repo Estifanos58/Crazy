@@ -124,7 +124,7 @@ export class RateLimitService {
     const key = `${this.KEY_PREFIX}${action}:${identifier}`;
 
     try {
-      const client = redisService.getClient();
+      const client = await redisService.getClient();
       const raw = (await client.eval(RATE_LIMIT_INCR_LUA, {
         keys: [key],
         arguments: [String(rule.windowMs)],

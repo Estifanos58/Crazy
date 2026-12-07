@@ -15,7 +15,7 @@ For detailed service internals, UML class/component diagrams, Redis keyspace sch
 - **`SessionAuthService`**: Verifies persistent credentials (`playerId`, `playerToken`) using `crypto.timingSafeEqual`. Never falls back to `socket.id` when explicit credentials are supplied and invalid.
 - **`RoomLockService`**: Protects every room mutation via per-room local Promise queues, Redis `SET lock:room:<roomId> <token> NX PX 5000`, periodic TTL renewal (`2500ms`), monotonic fencing tokens (`INCR lock:fence:<roomId>`), and atomic fenced Lua conditional writes (`SAVE_ROOM_FENCED` / `DELETE_ROOM_FENCED`). Throws `LockAcquisitionError` or `LockLostError` rather than executing unlocked.
 - **`RoomService`**: Enforces strict lifecycle transitions (`lobby` → `playing` → `finished`), allocates 6-character unambiguous room IDs atomically with `SET NX EX`, and prevents username-based session takeover on reconnection.
-- **`BlunderService`**: Holds illegal plays in server escrow (`room.blunderState`) to prevent card duplication. Persists blunder deadlines in a Redis Sorted Set (`blunder:deadlines`) with startup recovery and a `1000ms` idempotent sweeper under room locks. Client `no-revert` events are unconditionally rejected.
+- **`BlunderService`**: Holds illegal plays in server escrow (`room.blunderState`) to prevent card duplication. Persists blunder deadlines in a Redis Sorted Set (`blunder:deadlines`) with one-time startup recovery and local `TimerService` timers resolved idempotently under room locks (no background Redis polling). Client `no-revert` events are unconditionally rejected.
 - **`RateLimitService`**: Redis-backed atomic Lua fixed-window rate limits (`rl:<action>:<identifier>`) protecting Socket.IO handshakes, per-IP concurrent connections (`MAX_CONNECTIONS_PER_IP`, default `25`), room creation/joining, anti-enumeration `get-room` miss throttling, failed `rejoin-room` auth throttling, and gameplay events.
 - **`GameBroadcaster`**: Single sanitizer building public room views (`PublicRoom`), player-specific authoritative states (`GameStateResponse`), and per-player private broadcasts (`game-started`, `game-update`).
 - **`GameOrchestrator`**: Coordinates core turn actions (`playCard`, `takePunishment`, `leaveGame`, `playAgain`) under `RoomLockService`.
@@ -129,7 +129,7 @@ sequenceDiagram
         BS->>RED: ZREM blunder:deadlines <roomId>
         BS->>RED: SAVE_ROOM_FENCED_LUA
         BS-->>Opponent: Broadcast "crazy-called" + private "game-update"
-    else Timer or 1000ms Recovery Sweeper expires (>= 8s)
+    else Local Timer (or Startup Recovery) expires (>= 8s)
         BS->>RL: runWithLock(roomId) -> handleBlunderTimeout
         BS->>BS: Verify elapsed >= challengeTimeoutMs (idempotent)
         BS->>BS: Return escrowed cards + draw penalty + advance turn
@@ -178,7 +178,7 @@ sequenceDiagram
 
 ## 3. Health Checks & Observability
 
-- `GET /health` & `GET /health/live`: Process liveness probe (`200 OK`).
-- `GET /health/ready`: Readiness probe actively executing `PING` against Redis (`200 OK` with `store`, `activeConnections`, and `pendingBlunderTimers` when ready; `503 Service Unavailable` when required Redis is unreachable).
+- `GET /health` & `GET /health/live`: Zero-Redis process liveness probe (`200 OK`), used by container `HEALTHCHECK`s so frequent checks generate zero Redis commands.
+- `GET /health/ready`: Redis-dependent readiness probe executing `PING` against Redis (`200 OK` with `store`, `activeConnections`, and local `pendingBlunderTimers` when ready; `503 Service Unavailable` when required Redis is unreachable).
 - `GET /metrics`: Operational metrics in Prometheus exposition format (`Accept: application/json` returns JSON; optionally protected with `Authorization: Bearer <METRICS_TOKEN>` checked via `crypto.timingSafeEqual`).
 - **Structured Logging**: JSON log lines via `backend/src/utils/logger.ts` with `pid` metadata and automatic redaction of sensitive keys (`playerToken`, `token`, `lockToken`, `password`, `authorization`, `cards`, `yourCards`).

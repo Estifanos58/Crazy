@@ -143,7 +143,7 @@ export class RoomLockService {
 
     while (true) {
       try {
-        const client = redisService.getClient();
+        const client = await redisService.getClient();
         const result = await client.set(lockKey, token, {
           NX: true,
           PX: ttlMs,
@@ -211,7 +211,7 @@ export class RoomLockService {
   ): Promise<boolean> {
     const lockKey = `${this.LOCK_PREFIX}${roomId}`;
     try {
-      const client = redisService.getClient();
+      const client = await redisService.getClient();
       const result = await client.eval(RENEW_LOCK_LUA, {
         keys: [lockKey],
         arguments: [token, String(ttlMs)],
@@ -232,7 +232,7 @@ export class RoomLockService {
   static async releaseLock(roomId: string, token: string): Promise<void> {
     const lockKey = `${this.LOCK_PREFIX}${roomId}`;
     try {
-      const client = redisService.getClient();
+      const client = await redisService.getClient();
       await client.eval(RELEASE_LOCK_LUA, {
         keys: [lockKey],
         arguments: [token],
@@ -258,7 +258,7 @@ export class RoomLockService {
     const activeLock = this.assertLockHeld(roomId);
     const fenceKey = `${this.ROOM_FENCE_PREFIX}${roomId}`;
 
-    const client = redisService.getClient();
+    const client = await redisService.getClient();
     const status = Number(
       await client.eval(SAVE_ROOM_FENCED_LUA, {
         keys: [activeLock.lockKey, roomKey, fenceKey],
@@ -294,7 +294,7 @@ export class RoomLockService {
     const activeLock = this.assertLockHeld(roomId);
     const fenceKey = `${this.ROOM_FENCE_PREFIX}${roomId}`;
 
-    const client = redisService.getClient();
+    const client = await redisService.getClient();
     const status = Number(
       await client.eval(DELETE_ROOM_FENCED_LUA, {
         keys: [activeLock.lockKey, roomKey, fenceKey],

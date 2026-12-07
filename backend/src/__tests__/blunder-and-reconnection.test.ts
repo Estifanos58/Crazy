@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import redisService from '../config/redis';
 import { GameOrchestrator } from '../services/game.orchestrator';
-import { BlunderService } from '../services/blunder.service';
+import { BlunderService, BLUNDER_DEADLINES_KEY } from '../services/blunder.service';
+import { RoomLockService } from '../services/lock.service';
 import { RoomService } from '../services/room.service';
+import { TimerService } from '../services/timer.service';
 import type { Card, GameRoom, ServerPlayer } from '../types/game.types';
 
 function createPlayer(
@@ -183,6 +186,187 @@ describe('Blunder Lifecycle, Server Timeout Enforcement & Zero Duplication', () 
     assert.equal(aliceAfter?.cards.length, 3); // 1 returned + 2 penalty
 
     await RoomService.deleteRoom('room-blunder-timeout');
+  });
+
+  it('resolves newly registered blunder deadlines via local TimerService without background polling', async () => {
+    assert.equal('startRecoverySweeper' in BlunderService, false);
+
+    const roomId = 'room-blunder-local-timer';
+    const blunderCard: Card = { id: '9-spades', rank: '9', suit: 'spades' };
+    const p1 = createPlayer('p1', 'Alice', true, [blunderCard]);
+    const p2 = createPlayer('p2', 'Bob', false, [{ id: '10-hearts', rank: '10', suit: 'hearts' }]);
+
+    const room: GameRoom = {
+      roomId,
+      creatorId: 'p1',
+      players: [p1, p2],
+      deck: [
+        { id: '3-diamonds', rank: '3', suit: 'diamonds' },
+        { id: '4-diamonds', rank: '4', suit: 'diamonds' },
+      ],
+      pile: [{ id: '4-hearts', rank: '4', suit: 'hearts' }],
+      currentTurn: 'p1',
+      currentSuit: 'hearts',
+      turnDirection: 'clockwise',
+      gameStarted: true,
+      gameOver: false,
+      createdAt: Date.now(),
+    };
+
+    await RoomService.saveRoom(room);
+
+    await RoomLockService.runWithLock(roomId, async () => {
+      const latest = (await RoomService.getRoom(roomId))!;
+      const alice = latest.players.find((p) => p.id === 'p1')!;
+      await BlunderService.registerBlunderUnlocked(
+        latest,
+        alice,
+        [blunderCard],
+        'Wrong suit',
+        undefined,
+        { revertTimeoutMs: 30, challengeTimeoutMs: 70 }
+      );
+    });
+
+    assert.ok(BlunderService.getActiveLocalTimerCount() >= 1);
+
+    // Wait for local timer to fire and resolve under room lock
+    await new Promise((resolve) => setTimeout(resolve, 180));
+
+    const resolvedRoom = await RoomService.getRoom(roomId);
+    assert.equal(resolvedRoom?.blunderState, undefined);
+    assert.equal(resolvedRoom?.currentTurn, 'p2');
+    assert.equal(resolvedRoom?.players.find((p) => p.id === 'p1')?.cards.length, 3);
+
+    const deadlines = await redisService.zRangeByScoreWithScores(
+      BLUNDER_DEADLINES_KEY,
+      '-inf',
+      '+inf'
+    );
+    assert.equal(
+      deadlines.some((entry) => entry.value === roomId),
+      false
+    );
+
+    await RoomService.deleteRoom(roomId);
+  });
+
+  it('reschedules future persisted deadlines on startup recovery and executes them via local timer', async () => {
+    const roomId = 'room-blunder-future-recovery';
+    const blunderCard: Card = { id: '9-spades', rank: '9', suit: 'spades' };
+    const p1 = createPlayer('p1', 'Alice', true, [blunderCard]);
+    const p2 = createPlayer('p2', 'Bob', false, [{ id: '10-hearts', rank: '10', suit: 'hearts' }]);
+
+    const room: GameRoom = {
+      roomId,
+      creatorId: 'p1',
+      players: [p1, p2],
+      deck: [
+        { id: '3-diamonds', rank: '3', suit: 'diamonds' },
+        { id: '4-diamonds', rank: '4', suit: 'diamonds' },
+      ],
+      pile: [{ id: '4-hearts', rank: '4', suit: 'hearts' }],
+      currentTurn: 'p1',
+      currentSuit: 'hearts',
+      turnDirection: 'clockwise',
+      gameStarted: true,
+      gameOver: false,
+      createdAt: Date.now(),
+    };
+
+    await RoomService.saveRoom(room);
+
+    await RoomLockService.runWithLock(roomId, async () => {
+      const latest = (await RoomService.getRoom(roomId))!;
+      const alice = latest.players.find((p) => p.id === 'p1')!;
+      await BlunderService.registerBlunderUnlocked(
+        latest,
+        alice,
+        [blunderCard],
+        'Wrong suit',
+        undefined,
+        { revertTimeoutMs: 40, challengeTimeoutMs: 120 }
+      );
+    });
+
+    // Simulate process restart before deadline expires
+    TimerService.clearAllTimers();
+
+    const recovery = await BlunderService.recoverDeadlines();
+    assert.ok(recovery.rescheduledFuture >= 1);
+
+    // Should still be active immediately after recovery
+    const midRoom = await RoomService.getRoom(roomId);
+    assert.equal(midRoom?.blunderState?.active, true);
+
+    // Wait for rescheduled local timer to execute
+    await new Promise((resolve) => setTimeout(resolve, 220));
+
+    const finalRoom = await RoomService.getRoom(roomId);
+    assert.equal(finalRoom?.blunderState, undefined);
+    assert.equal(finalRoom?.currentTurn, 'p2');
+    assert.equal(finalRoom?.players.find((p) => p.id === 'p1')?.cards.length, 3);
+
+    await RoomService.deleteRoom(roomId);
+  });
+
+  it('keeps blunder resolution safe under concurrent timeout and call-crazy races', async () => {
+    const roomId = 'room-blunder-race';
+    const blunderCard: Card = { id: '9-spades', rank: '9', suit: 'spades' };
+    const p1 = createPlayer('p1', 'Alice', true, [blunderCard]);
+    const p2 = createPlayer('p2', 'Bob', false, [{ id: '10-hearts', rank: '10', suit: 'hearts' }]);
+
+    const room: GameRoom = {
+      roomId,
+      creatorId: 'p1',
+      players: [p1, p2],
+      deck: [
+        { id: '3-diamonds', rank: '3', suit: 'diamonds' },
+        { id: '4-diamonds', rank: '4', suit: 'diamonds' },
+        { id: '5-diamonds', rank: '5', suit: 'diamonds' },
+      ],
+      pile: [{ id: '4-hearts', rank: '4', suit: 'hearts' }],
+      currentTurn: 'p1',
+      currentSuit: 'hearts',
+      turnDirection: 'clockwise',
+      gameStarted: true,
+      gameOver: false,
+      createdAt: Date.now(),
+    };
+
+    await RoomService.saveRoom(room);
+
+    await RoomLockService.runWithLock(roomId, async () => {
+      const latest = (await RoomService.getRoom(roomId))!;
+      const alice = latest.players.find((p) => p.id === 'p1')!;
+      await BlunderService.registerBlunderUnlocked(
+        latest,
+        alice,
+        [blunderCard],
+        'Wrong suit',
+        undefined,
+        { revertTimeoutMs: 10, challengeTimeoutMs: 40 }
+      );
+    });
+
+    TimerService.clearAllTimers();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const results = await Promise.all([
+      BlunderService.handleBlunderTimeout(roomId),
+      BlunderService.handleBlunderTimeout(roomId),
+      BlunderService.handleBlunderTimeout(roomId),
+    ]);
+
+    const resolvedCount = results.filter((r) => r.resolved).length;
+    assert.equal(resolvedCount, 1);
+
+    const finalRoom = await RoomService.getRoom(roomId);
+    assert.equal(finalRoom?.blunderState, undefined);
+    assert.equal(finalRoom?.players.find((p) => p.id === 'p1')?.cards.length, 3);
+    assert.equal(RoomLockService.hasPendingQueue(roomId), false);
+
+    await RoomService.deleteRoom(roomId);
   });
 });
 

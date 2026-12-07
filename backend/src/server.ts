@@ -1,7 +1,9 @@
 import dotenv from 'dotenv';
 
-// Load environment variables FIRST before any other imports
-dotenv.config();
+// Load environment variables FIRST before any other imports (skip during unit tests)
+if (process.env.NODE_ENV !== 'test') {
+  dotenv.config();
+}
 
 import crypto from 'node:crypto';
 import express from 'express';
@@ -104,12 +106,11 @@ export function createAppServer(): { app: express.Express; httpServer: HttpServe
       return;
     }
 
-    const pendingBlunderTimers = await BlunderService.getPendingDeadlineCount();
     res.status(200).json({
       status: 'ready',
       store: mode,
       activeConnections: metrics.getActiveConnections(),
-      pendingBlunderTimers,
+      pendingBlunderTimers: BlunderService.getActiveLocalTimerCount(),
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
     });
@@ -141,10 +142,8 @@ async function startServer(): Promise<void> {
   const port = Number(process.env.PORT || 3001);
 
   try {
-    await redisService.connect();
-
-    // Recover any durable blunder deadlines persisted before restart and keep sweeping
-    BlunderService.startRecoverySweeper(io);
+    // Perform one-time startup recovery of durable blunder deadlines (lazily connects Redis if configured)
+    await BlunderService.recoverDeadlines(io);
 
     httpServer.listen(port, () => {
       logger.info('Server started', {
@@ -157,7 +156,6 @@ async function startServer(): Promise<void> {
 
     const shutdown = async (signal: string) => {
       logger.info('Shutdown signal received', { signal });
-      BlunderService.stopRecoverySweeper();
       TimerService.clearAllTimers();
       io.close();
       await redisService.disconnect();

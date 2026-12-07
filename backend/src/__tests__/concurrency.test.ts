@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import redisService from '../config/redis';
 import { LockAcquisitionError, RoomLockService } from '../services/lock.service';
 import { RoomService } from '../services/room.service';
+import { GameOrchestrator } from '../services/game.orchestrator';
 import type { GameRoom } from '../types/game.types';
 
 describe('Concurrency Control, Distributed Lock Safety & Queue Cleanup', () => {
@@ -150,6 +151,64 @@ describe('Concurrency Control, Distributed Lock Safety & Queue Cleanup', () => {
 
     const room = await RoomService.getRoom(roomId);
     assert.equal(room?.players.length, 2);
+
+    await RoomService.deleteRoom(roomId);
+  });
+
+  it('serializes concurrent GameOrchestrator.playCard calls without double-playing or corrupting state', async () => {
+    const roomId = 'concurrent-play-card-room';
+    const cardA = { id: '4-hearts', rank: '4' as const, suit: 'hearts' as const };
+    const cardB = { id: '9-hearts', rank: '9' as const, suit: 'hearts' as const };
+
+    const initialRoom: GameRoom = {
+      roomId,
+      creatorId: 'p1',
+      players: [
+        {
+          id: 'p1',
+          token: 'token_p1_secret',
+          username: 'Alice',
+          avatar: '🦊',
+          cards: [cardA, cardB],
+          isCreator: true,
+          connected: true,
+        },
+        {
+          id: 'p2',
+          token: 'token_p2_secret',
+          username: 'Bob',
+          avatar: '🦁',
+          cards: [{ id: '10-clubs', rank: '10', suit: 'clubs' }],
+          isCreator: false,
+          connected: true,
+        },
+      ],
+      deck: [],
+      pile: [{ id: '3-hearts', rank: '3', suit: 'hearts' }],
+      currentTurn: 'p1',
+      currentSuit: 'hearts',
+      turnDirection: 'clockwise',
+      gameStarted: true,
+      gameOver: false,
+      createdAt: Date.now(),
+    };
+
+    await RoomService.saveRoom(initialRoom);
+
+    const [resA, resB] = await Promise.all([
+      GameOrchestrator.playCard(roomId, 'alice-sock', [cardA], undefined, 'p1', 'token_p1_secret'),
+      GameOrchestrator.playCard(roomId, 'alice-sock', [cardB], undefined, 'p1', 'token_p1_secret'),
+    ]);
+
+    const successes = [resA, resB].filter((r) => r.success);
+    const failures = [resA, resB].filter((r) => !r.success);
+    assert.equal(successes.length, 1);
+    assert.equal(failures.length, 1);
+
+    const updatedRoom = await RoomService.getRoom(roomId);
+    assert.equal(updatedRoom?.players.find((p) => p.id === 'p1')?.cards.length, 1);
+    assert.equal(updatedRoom?.pile?.length, 2);
+    assert.equal(RoomLockService.hasPendingQueue(roomId), false);
 
     await RoomService.deleteRoom(roomId);
   });

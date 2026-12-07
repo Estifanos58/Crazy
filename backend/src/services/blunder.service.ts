@@ -16,8 +16,18 @@ export const DEFAULT_CHALLENGE_TIMEOUT_MS = 8000;
 export const BLUNDER_DEADLINES_KEY = 'blunder:deadlines';
 
 export class BlunderService {
-  private static sweepInterval: NodeJS.Timeout | null = null;
-  private static sweepInFlight = false;
+  /**
+   * Schedule a local timer for blunder expiration, automatically rescheduling
+   * if event-loop / OS timer jitter triggers slightly before the deadline.
+   */
+  private static scheduleLocalTimer(roomId: string, delayMs: number, io?: Server): void {
+    TimerService.setTimer(`blunder:${roomId}`, Math.max(25, delayMs), async () => {
+      const result = await BlunderService.handleBlunderTimeout(roomId, io);
+      if (!result.resolved && result.retryAfterMs && result.retryAfterMs > 0) {
+        BlunderService.scheduleLocalTimer(roomId, result.retryAfterMs + 25, io);
+      }
+    });
+  }
 
   /**
    * Record a durable blunder deadline in Redis ZSET so expiration survives backend restarts.
@@ -43,7 +53,7 @@ export class BlunderService {
   }
 
   /**
-   * Recover durable blunder deadlines from Redis after a restart (or sweep due entries).
+   * One-time recovery of durable blunder deadlines from Redis on startup.
    * - Already-expired deadlines are resolved idempotently under room lock.
    * - Future deadlines get local timers scheduled for prompt execution.
    */
@@ -79,9 +89,7 @@ export class BlunderService {
         }
       } else {
         const delayMs = Math.max(25, expiresAt - now + 25);
-        TimerService.setTimer(`blunder:${roomId}`, delayMs, async () => {
-          await BlunderService.handleBlunderTimeout(roomId, io);
-        });
+        this.scheduleLocalTimer(roomId, delayMs, io);
         rescheduledFuture += 1;
       }
     }
@@ -96,84 +104,8 @@ export class BlunderService {
     return { recoveredDue, rescheduledFuture };
   }
 
-  /**
-   * Process any due blunder deadlines (called periodically by the background sweeper).
-   */
-  static async sweepDueDeadlines(io?: Server): Promise<number> {
-    if (this.sweepInFlight) return 0;
-    this.sweepInFlight = true;
-    let resolvedCount = 0;
-
-    try {
-      const dueEntries = await redisService.zRangeByScoreWithScores(
-        BLUNDER_DEADLINES_KEY,
-        '-inf',
-        Date.now()
-      );
-
-      for (const entry of dueEntries) {
-        try {
-          const result = await this.handleBlunderTimeout(entry.value, io);
-          if (result.resolved) {
-            resolvedCount += 1;
-          }
-        } catch (error) {
-          logger.warn('Error processing due blunder deadline during sweep', {
-            roomId: entry.value,
-            error: error instanceof Error ? error : String(error),
-          });
-        }
-      }
-    } catch (error) {
-      logger.warn('Blunder deadline sweep failed', {
-        error: error instanceof Error ? error : String(error),
-      });
-    } finally {
-      this.sweepInFlight = false;
-    }
-
-    return resolvedCount;
-  }
-
-  /**
-   * Start durable deadline recovery & periodic sweeper on backend boot.
-   */
-  static startRecoverySweeper(io?: Server, intervalMs = 1000): void {
-    this.stopRecoverySweeper();
-
-    void this.recoverDeadlines(io).catch((error) => {
-      logger.error('Initial blunder deadline recovery failed', {
-        error: error instanceof Error ? error : String(error),
-      });
-    });
-
-    this.sweepInterval = setInterval(() => {
-      void this.sweepDueDeadlines(io);
-    }, intervalMs);
-
-    if (typeof this.sweepInterval.unref === 'function') {
-      this.sweepInterval.unref();
-    }
-  }
-
-  static stopRecoverySweeper(): void {
-    if (this.sweepInterval) {
-      clearInterval(this.sweepInterval);
-      this.sweepInterval = null;
-    }
-  }
-
-  static async getPendingDeadlineCount(): Promise<number> {
-    try {
-      const entries = await redisService.zRangeByScoreWithScores(
-        BLUNDER_DEADLINES_KEY,
-        '-inf',
-        '+inf'
-      );
-      return entries.length;
-    } catch {
-      return 0;
-    }
+  static getActiveLocalTimerCount(): number {
+    return TimerService.getActiveTimerCount('blunder:');
   }
 
   /**
@@ -216,12 +148,8 @@ export class BlunderService {
     await RoomService.saveRoom(room);
     await this.persistDeadline(room.roomId, expiresAt);
 
-    // Local fast-path timer paired with the Redis durable deadline
-    if (io) {
-      TimerService.setTimer(`blunder:${room.roomId}`, challengeTimeoutMs + 25, async () => {
-        await BlunderService.handleBlunderTimeout(room.roomId, io);
-      });
-    }
+    // Local timer paired with the Redis durable deadline (no background Redis polling needed)
+    this.scheduleLocalTimer(room.roomId, challengeTimeoutMs + 25, io);
 
     const events: GameEvent[] = [
       {
@@ -386,7 +314,13 @@ export class BlunderService {
   static async handleBlunderTimeout(
     roomId: string,
     io?: Server
-  ): Promise<{ resolved: boolean; error?: string; events: GameEvent[]; room?: GameRoom }> {
+  ): Promise<{
+    resolved: boolean;
+    error?: string;
+    retryAfterMs?: number;
+    events: GameEvent[];
+    room?: GameRoom;
+  }> {
     return await RoomLockService.runWithLock(roomId, async () => {
       const room = await RoomService.getRoom(roomId);
       if (!room || !room.blunderState || !room.blunderState.active) {
@@ -404,6 +338,7 @@ export class BlunderService {
         return {
           resolved: false,
           error: 'Blunder challenge window has not expired yet',
+          retryAfterMs: challengeTimeoutMs - elapsed,
           events: [],
         };
       }

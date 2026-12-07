@@ -12,6 +12,47 @@ export interface LockClient {
   eval(script: string, config: { keys: string[]; arguments: string[] }): Promise<unknown>;
 }
 
+export interface RedisClientLike extends LockClient {
+  readonly isOpen: boolean;
+  readonly isReady: boolean;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  once?(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
+  connect(): Promise<unknown>;
+  quit(): Promise<unknown>;
+  disconnect(): Promise<unknown>;
+  ping(): Promise<string>;
+  setEx(key: string, seconds: number, value: string): Promise<string>;
+  get(key: string): Promise<string | null>;
+  del(key: string): Promise<number>;
+  exists(key: string): Promise<number>;
+  zAdd(key: string, members: { score: number; value: string }): Promise<number>;
+  zRem(key: string, member: string): Promise<number>;
+  zRangeByScoreWithScores(
+    key: string,
+    min: number | '-inf',
+    max: number | '+inf'
+  ): Promise<Array<{ value: string; score: number }>>;
+}
+
+export interface RedisClientFactoryOptions {
+  url: string;
+  tls: boolean;
+  connectTimeout: number;
+  reconnectStrategy: (retries: number) => number | Error;
+}
+
+export type RedisClientFactory = (options: RedisClientFactoryOptions) => RedisClientLike;
+
+export interface RedisServiceOptions {
+  clientFactory?: RedisClientFactory;
+  maxConnectAttempts?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+  connectTimeoutMs?: number;
+}
+
 interface MemoryItem {
   value: string;
   expiry?: number;
@@ -61,67 +102,236 @@ export function resolveRedisPolicy(env: NodeJS.ProcessEnv = process.env): {
   };
 }
 
-class RedisService {
-  private client: RedisClientType | null = null;
+function defaultClientFactory(options: RedisClientFactoryOptions): RedisClientLike {
+  return createClient({
+    url: options.url,
+    socket: {
+      tls: options.tls,
+      connectTimeout: options.connectTimeout,
+      reconnectStrategy: options.reconnectStrategy,
+    },
+  }) as unknown as RedisClientType as unknown as RedisClientLike;
+}
+
+export class RedisService {
+  private client: RedisClientLike | null = null;
   private isConnected = false;
   private mode: 'redis' | 'memory' = 'redis';
-  private connectAttempts = 0;
-  private readonly maxConnectAttempts = 5;
+  private connectingPromise: Promise<void> | null = null;
+  private disconnectEpoch = 0;
+  private activeRedisUrl: string | null = null;
+  private readonly env: NodeJS.ProcessEnv;
+  private clientFactory: RedisClientFactory;
+  private readonly maxConnectAttempts: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly retryMaxDelayMs: number;
+  private readonly connectTimeoutMs: number;
   private memoryStore: Map<string, MemoryItem> = new Map();
   private memorySortedSets: Map<string, Map<string, number>> = new Map();
   private customLockClientOverride: LockClient | null = null;
 
-  constructor() {
-    const policy = resolveRedisPolicy(process.env);
-    if (policy.explicitMemoryOnly) {
-      this.mode = 'memory';
-      this.client = null;
-      return;
-    }
+  constructor(env: NodeJS.ProcessEnv = process.env, options: RedisServiceOptions = {}) {
+    this.env = env;
+    this.clientFactory = options.clientFactory ?? defaultClientFactory;
+    this.maxConnectAttempts = options.maxConnectAttempts ?? 5;
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 250;
+    this.retryMaxDelayMs = options.retryMaxDelayMs ?? 1500;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 3000;
 
-    const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-    this.mode = 'redis';
-    this.initClient(redisUrl);
+    // Validate environment policy at startup, but defer opening any Redis socket until needed.
+    const policy = resolveRedisPolicy(this.env);
+    this.mode = policy.explicitMemoryOnly ? 'memory' : 'redis';
+    this.client = null;
   }
 
   private initClient(redisUrl: string): void {
     try {
-      this.client = createClient({
+      const createdClient = this.clientFactory({
         url: redisUrl,
-        socket: {
-          tls: redisUrl.startsWith('rediss://'),
-          reconnectStrategy: (retries) => {
-            if (retries > 10) {
-              return new Error('Max reconnection attempts reached');
-            }
-            return Math.min(retries * 500, 3000);
-          },
+        tls: redisUrl.startsWith('rediss://'),
+        connectTimeout: this.connectTimeoutMs,
+        reconnectStrategy: (retries) => {
+          if (retries > 10) {
+            return new Error('Max reconnection attempts reached');
+          }
+          return Math.min(retries * 500, 3000);
         },
       });
 
-      this.client.on('error', (err: unknown) => {
+      this.client = createdClient;
+
+      createdClient.on('error', (err: unknown) => {
+        if (this.client !== createdClient) return;
         this.isConnected = false;
         logger.warn('Redis client error', { error: err instanceof Error ? err : String(err) });
       });
 
-      this.client.on('connect', () => {
+      createdClient.on('connect', () => {
+        if (this.client !== createdClient) return;
         logger.info('Redis socket connected');
       });
 
-      this.client.on('ready', () => {
+      createdClient.on('ready', () => {
+        if (this.client !== createdClient) return;
         this.isConnected = true;
         this.mode = 'redis';
         logger.info('Redis client ready');
       });
 
-      this.client.on('end', () => {
+      createdClient.on('end', () => {
+        if (this.client !== createdClient) return;
         this.isConnected = false;
+        this.client = null;
       });
     } catch (err) {
       logger.error('Failed to initialize Redis client', {
         error: err instanceof Error ? err : String(err),
       });
       this.client = null;
+    }
+  }
+
+  private async safeTeardownClient(preferQuit = false): Promise<void> {
+    const client = this.client;
+    this.client = null;
+    this.isConnected = false;
+    if (!client) return;
+
+    try {
+      if (preferQuit && client.isOpen) {
+        await client.quit();
+      } else if (client.isOpen) {
+        await client.disconnect();
+      }
+    } catch {
+      try {
+        await client.disconnect();
+      } catch {
+        // Ignore disconnect errors on shutdown/teardown
+      }
+    }
+  }
+
+  private waitForExistingReconnect(client: RedisClientLike): Promise<boolean> {
+    if (client.isReady) {
+      return Promise.resolve(true);
+    }
+    if (!client.isOpen) {
+      return Promise.resolve(false);
+    }
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        const off = client.off?.bind(client) ?? client.removeListener?.bind(client);
+        if (off) {
+          off('ready', onReady);
+          off('end', onEnd);
+        }
+      };
+
+      const finish = (ready: boolean) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(ready);
+      };
+
+      const onReady = () => finish(true);
+      const onEnd = () => finish(false);
+
+      const timer = setTimeout(() => finish(false), this.connectTimeoutMs);
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
+
+      if (client.once) {
+        client.once('ready', onReady);
+        client.once('end', onEnd);
+      } else {
+        client.on('ready', onReady);
+        client.on('end', onEnd);
+      }
+    });
+  }
+
+  private async performConnect(
+    targetUrl: string,
+    policy: { redisMandatory: boolean; explicitMemoryOnly: boolean },
+    epoch: number
+  ): Promise<void> {
+    if (this.client && this.client.isOpen && !this.client.isReady) {
+      const reconnected = await this.waitForExistingReconnect(this.client);
+      if (epoch !== this.disconnectEpoch) {
+        throw new Error('Redis connection aborted due to disconnect');
+      }
+      if (reconnected) {
+        this.isConnected = true;
+        this.mode = 'redis';
+        this.activeRedisUrl = targetUrl;
+        return;
+      }
+      await this.safeTeardownClient(false);
+    }
+
+    for (let attempt = 1; attempt <= this.maxConnectAttempts; attempt++) {
+      if (epoch !== this.disconnectEpoch) {
+        throw new Error('Redis connection aborted due to disconnect');
+      }
+
+      if (!this.client || !this.client.isOpen) {
+        this.initClient(targetUrl);
+      }
+
+      if (!this.client) {
+        throw new Error('Redis client could not be initialized');
+      }
+
+      try {
+        logger.info('Connecting to Redis', {
+          attempt,
+          maxAttempts: this.maxConnectAttempts,
+        });
+        await this.client.connect();
+
+        if (epoch !== this.disconnectEpoch) {
+          await this.safeTeardownClient(false);
+          throw new Error('Redis connection aborted due to disconnect');
+        }
+
+        this.isConnected = true;
+        this.mode = 'redis';
+        this.activeRedisUrl = targetUrl;
+        logger.info('Connected to Redis');
+        return;
+      } catch (error) {
+        this.isConnected = false;
+        await this.safeTeardownClient(false);
+
+        if (epoch !== this.disconnectEpoch) {
+          throw new Error('Redis connection aborted due to disconnect');
+        }
+
+        logger.warn('Redis connection attempt failed', {
+          attempt,
+          error: error instanceof Error ? error : String(error),
+        });
+
+        if (attempt >= this.maxConnectAttempts) {
+          if (policy.redisMandatory) {
+            throw new Error(
+              'Failed to connect to Redis after maximum attempts (Redis is mandatory in this environment)'
+            );
+          }
+          logger.warn('Redis unavailable; using explicitly permitted non-production memory store');
+          this.mode = 'memory';
+          return;
+        }
+
+        const delayMs = Math.min(attempt * this.retryBaseDelayMs, this.retryMaxDelayMs);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
     }
   }
 
@@ -136,92 +346,105 @@ class RedisService {
   }
 
   isRedisMandatory(): boolean {
-    return resolveRedisPolicy(process.env).redisMandatory;
+    return resolveRedisPolicy(this.env).redisMandatory;
+  }
+
+  hasActiveConnection(): boolean {
+    return this.isConnected && Boolean(this.client?.isOpen) && Boolean(this.client?.isReady);
+  }
+
+  hasClientInstance(): boolean {
+    return this.client !== null;
+  }
+
+  /**
+   * Lazily establish a Redis connection when needed and coalesce concurrent connection attempts.
+   * Reuses the active connection if already open and ready.
+   */
+  async ensureConnected(redisUrlOverride?: string): Promise<void> {
+    const policy = resolveRedisPolicy(this.env);
+
+    if (redisUrlOverride) {
+      if (
+        this.mode === 'redis' &&
+        this.activeRedisUrl === redisUrlOverride &&
+        this.hasActiveConnection()
+      ) {
+        return;
+      }
+
+      if (this.connectingPromise && this.activeRedisUrl === redisUrlOverride) {
+        await this.connectingPromise;
+        return;
+      }
+
+      if (this.connectingPromise) {
+        await this.connectingPromise.catch(() => undefined);
+      }
+
+      if (this.client && this.activeRedisUrl !== redisUrlOverride) {
+        await this.disconnect();
+      }
+
+      this.mode = 'redis';
+      this.activeRedisUrl = redisUrlOverride;
+    } else {
+      if (this.mode === 'memory') {
+        if (policy.redisMandatory) {
+          throw new Error(
+            'In-memory store fallback is forbidden when Redis is mandatory in this environment'
+          );
+        }
+        return;
+      }
+
+      if (this.hasActiveConnection()) {
+        return;
+      }
+    }
+
+    if (this.connectingPromise) {
+      await this.connectingPromise;
+      return;
+    }
+
+    const targetUrl = redisUrlOverride || this.activeRedisUrl || this.env.REDIS_URL || 'redis://localhost:6379';
+    const effectivePolicy = redisUrlOverride
+      ? { redisMandatory: policy.redisMandatory, explicitMemoryOnly: false }
+      : policy;
+    const epoch = this.disconnectEpoch;
+
+    this.connectingPromise = this.performConnect(targetUrl, effectivePolicy, epoch).finally(() => {
+      this.connectingPromise = null;
+    });
+
+    await this.connectingPromise;
   }
 
   async connect(redisUrlOverride?: string): Promise<void> {
-    const policy = resolveRedisPolicy(process.env);
-
-    if (redisUrlOverride) {
-      await this.disconnect();
-      this.connectAttempts = 0;
-      this.mode = 'redis';
-      this.initClient(redisUrlOverride);
-    } else if (policy.explicitMemoryOnly) {
-      this.mode = 'memory';
-      return;
-    } else if (!this.client) {
-      const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-      this.mode = 'redis';
-      this.initClient(redisUrl);
-    }
-
-    if (this.isConnected) {
-      return;
-    }
-
-    if (!this.client) {
-      throw new Error('Redis client could not be initialized');
-    }
-
-    while (!this.isConnected && this.connectAttempts < this.maxConnectAttempts) {
-      try {
-        this.connectAttempts += 1;
-        logger.info('Connecting to Redis', {
-          attempt: this.connectAttempts,
-          maxAttempts: this.maxConnectAttempts,
-        });
-        await this.client.connect();
-        this.isConnected = true;
-        this.mode = 'redis';
-        logger.info('Connected to Redis');
-        return;
-      } catch (error) {
-        logger.warn('Redis connection attempt failed', {
-          attempt: this.connectAttempts,
-          error: error instanceof Error ? error : String(error),
-        });
-        if (this.connectAttempts >= this.maxConnectAttempts) {
-          if (policy.redisMandatory) {
-            throw new Error(
-              'Failed to connect to Redis after maximum attempts (Redis is mandatory in this environment)'
-            );
-          }
-          logger.warn('Redis unavailable; using explicitly permitted non-production memory store');
-          this.mode = 'memory';
-          return;
-        }
-        const delayMs = Math.min(this.connectAttempts * 500, 2000);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-      }
-    }
+    await this.ensureConnected(redisUrlOverride);
   }
 
   async disconnect(): Promise<void> {
-    if (this.client) {
-      try {
-        if (this.client.isOpen) {
-          await this.client.quit();
-        }
-      } catch {
-        try {
-          await this.client.disconnect();
-        } catch {
-          // Ignore disconnect errors on shutdown
-        }
-      }
-      this.isConnected = false;
+    this.disconnectEpoch += 1;
+    if (this.connectingPromise) {
+      await this.connectingPromise.catch(() => undefined);
     }
+    await this.safeTeardownClient(true);
   }
 
   async ping(): Promise<boolean> {
     if (this.mode === 'memory') {
       return !this.isRedisMandatory();
     }
-    if (!this.client || !this.isConnected) {
-      return false;
-    }
     try {
+      await this.ensureConnected();
+      if (this.getMode() === 'memory') {
+        return !this.isRedisMandatory();
+      }
+      if (!this.client) {
+        return false;
+      }
       const pong = await this.client.ping();
       return pong === 'PONG';
     } catch {
@@ -235,20 +458,31 @@ class RedisService {
 
   isReady(): boolean {
     if (this.mode === 'redis') {
-      return this.isConnected && Boolean(this.client?.isReady);
+      return this.hasActiveConnection();
     }
     return !this.isRedisMandatory();
   }
 
-  async set(key: string, value: string, expirySeconds?: number): Promise<void> {
+  private async getConnectedRedisClient(): Promise<RedisClientLike | null> {
     if (this.mode === 'redis') {
-      if (!this.client || !this.isConnected) {
-        throw new Error('Redis is disconnected');
-      }
+      await this.ensureConnected();
+    }
+    if (this.getMode() !== 'redis') {
+      return null;
+    }
+    if (!this.client || !this.isConnected) {
+      throw new Error('Redis is disconnected');
+    }
+    return this.client;
+  }
+
+  async set(key: string, value: string, expirySeconds?: number): Promise<void> {
+    const client = await this.getConnectedRedisClient();
+    if (client) {
       if (expirySeconds) {
-        await this.client.setEx(key, expirySeconds, value);
+        await client.setEx(key, expirySeconds, value);
       } else {
-        await this.client.set(key, value);
+        await client.set(key, value);
       }
       return;
     }
@@ -261,11 +495,9 @@ class RedisService {
    * Atomic create-only set (`SET key value NX EX expirySeconds`). Returns true if created, false if key already exists.
    */
   async setIfNotExists(key: string, value: string, expirySeconds?: number): Promise<boolean> {
-    if (this.mode === 'redis') {
-      if (!this.client || !this.isConnected) {
-        throw new Error('Redis is disconnected');
-      }
-      const result = await this.client.set(key, value, {
+    const client = await this.getConnectedRedisClient();
+    if (client) {
+      const result = await client.set(key, value, {
         NX: true,
         ...(expirySeconds ? { EX: expirySeconds } : {}),
       });
@@ -282,22 +514,18 @@ class RedisService {
   }
 
   async get(key: string): Promise<string | null> {
-    if (this.mode === 'redis') {
-      if (!this.client || !this.isConnected) {
-        throw new Error('Redis is disconnected');
-      }
-      return await this.client.get(key);
+    const client = await this.getConnectedRedisClient();
+    if (client) {
+      return await client.get(key);
     }
 
     return this.getMemoryItem(key)?.value ?? null;
   }
 
   async delete(key: string): Promise<void> {
-    if (this.mode === 'redis') {
-      if (!this.client || !this.isConnected) {
-        throw new Error('Redis is disconnected');
-      }
-      await this.client.del(key);
+    const client = await this.getConnectedRedisClient();
+    if (client) {
+      await client.del(key);
       return;
     }
 
@@ -305,11 +533,9 @@ class RedisService {
   }
 
   async exists(key: string): Promise<boolean> {
-    if (this.mode === 'redis') {
-      if (!this.client || !this.isConnected) {
-        throw new Error('Redis is disconnected');
-      }
-      const result = await this.client.exists(key);
+    const client = await this.getConnectedRedisClient();
+    if (client) {
+      const result = await client.exists(key);
       return result === 1;
     }
 
@@ -319,11 +545,9 @@ class RedisService {
   // ============ SORTED SET HELPERS (FOR DURABLE TIMERS) ============
 
   async zAdd(key: string, score: number, member: string): Promise<void> {
-    if (this.mode === 'redis') {
-      if (!this.client || !this.isConnected) {
-        throw new Error('Redis is disconnected');
-      }
-      await this.client.zAdd(key, { score, value: member });
+    const client = await this.getConnectedRedisClient();
+    if (client) {
+      await client.zAdd(key, { score, value: member });
       return;
     }
 
@@ -336,11 +560,9 @@ class RedisService {
   }
 
   async zRem(key: string, member: string): Promise<void> {
-    if (this.mode === 'redis') {
-      if (!this.client || !this.isConnected) {
-        throw new Error('Redis is disconnected');
-      }
-      await this.client.zRem(key, member);
+    const client = await this.getConnectedRedisClient();
+    if (client) {
+      await client.zRem(key, member);
       return;
     }
 
@@ -358,11 +580,9 @@ class RedisService {
     min: number | '-inf',
     max: number | '+inf'
   ): Promise<Array<{ value: string; score: number }>> {
-    if (this.mode === 'redis') {
-      if (!this.client || !this.isConnected) {
-        throw new Error('Redis is disconnected');
-      }
-      const entries = await this.client.zRangeByScoreWithScores(key, min, max);
+    const client = await this.getConnectedRedisClient();
+    if (client) {
+      const entries = await client.zRangeByScoreWithScores(key, min, max);
       return entries.map((entry) => ({ value: entry.value, score: entry.score }));
     }
 
@@ -383,19 +603,17 @@ class RedisService {
   }
 
   /**
-   * Returns the low-level lock/script client.
+   * Returns the low-level lock/script client, lazily connecting in Redis mode.
    * In Redis mode, NEVER silently falls back to memory if Redis is down.
    */
-  getClient(): LockClient {
+  async getClient(): Promise<LockClient> {
     if (this.customLockClientOverride) {
       return this.customLockClientOverride;
     }
 
-    if (this.mode === 'redis') {
-      if (!this.client || !this.isConnected) {
-        throw new Error('Redis lock client unavailable');
-      }
-      return this.client as unknown as LockClient;
+    const client = await this.getConnectedRedisClient();
+    if (client) {
+      return client;
     }
 
     // Explicit non-production in-memory atomic client mirroring Redis Lua script semantics
